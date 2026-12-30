@@ -1,0 +1,3 @@
+# EXEMPLOS FICTÍCIOS — substituir apenas em arquivo privado fora do repositório
+trabalho ksk_EXAMPLE_A
+ksk_EXAMPLE_B

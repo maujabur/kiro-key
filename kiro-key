@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""Select an authorized Kiro account by included-plan credit balance.
+
+No external Python dependencies. Probe: Kiro CLI V2 /usage (headless).
+The browser login, if present, takes precedence over KIRO_API_KEY; confirm
+your authentication with 'kiro-cli whoami' before using this utility.
+"""
+import argparse
+import os
+import math
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from decimal import Decimal
+from pathlib import Path
+
+VERSION = "0.1.0"
+NUMBER = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+USAGE = re.compile(
+    rf"Credits\s*\(\s*({NUMBER})\s+of\s+({NUMBER})\s+covered in plan\s*\)",
+    re.I,
+)
+HEADER = re.compile(
+    r"Estimated Usage\s*\|\s*resets on\s*([^|\r\n]+)\|\s*([^\r\n]+)", re.I
+)
+ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+@dataclass(frozen=True)
+class Account:
+    name: str
+    key: str = field(repr=False)
+
+@dataclass(frozen=True)
+class Balance:
+    account: Account
+    used: Decimal
+    limit: Decimal
+    reset: str
+    plan: str
+
+    @property
+    def available(self):
+        return max(Decimal(0), self.limit - self.used)
+
+def default_path():
+    config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    return Path(os.environ.get("KIRO_KEYS_FILE", config / "kiro-key" / "keys.txt"))
+
+def read_accounts(path):
+    # Only read a private regular file owned by this user. Never source it.
+    path = path.expanduser()
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            info = os.fstat(f.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                raise ValueError("O arquivo de chaves deve ser regular e pertencer ao usuário.")
+            if info.st_mode & 0o077:
+                raise ValueError(f"Permissões inseguras: execute chmod 600 '{path}'.")
+            accounts = []
+            names, keys = set(), set()
+            for line_no, raw in enumerate(f, 1):
+                raw = raw.strip()
+                if not raw or raw.startswith("#"):
+                    continue
+                parts = raw.split()
+                if len(parts) == 1:
+                    name, key = f"chave-{line_no:02d}", parts[0]
+                elif len(parts) == 2:
+                    name, key = parts
+                else:
+                    raise ValueError(f"Linha {line_no}: use APELIDO CHAVE ou somente CHAVE.")
+                if not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or name.startswith("ksk_") or not key.startswith("ksk_") or len(key) <= 4:
+                    raise ValueError(f"Linha {line_no}: apelido ou formato de chave inválido.")
+                if name in names or key in keys:
+                    raise ValueError(f"Linha {line_no}: apelido ou chave duplicada.")
+                names.add(name)
+                keys.add(key)
+                accounts.append(Account(name, key))
+    except OSError:
+        raise ValueError(f"Não foi possível abrir o arquivo privado: {path}") from None
+    except UnicodeError:
+        raise ValueError("O arquivo de chaves deve estar em UTF-8.") from None
+    if not accounts:
+        raise ValueError("Nenhuma chave encontrada.")
+    return accounts
+
+def with_key(account):
+    return {**os.environ, "KIRO_API_KEY": account.key}
+
+def parse_usage(account, output):
+    output = ANSI.sub("", output)
+    matches = list(USAGE.finditer(output))
+    if len(matches) != 1:
+        raise ValueError("Resposta sem saldo reconhecível.")
+    used, limit = (Decimal(v.replace(",", "")) for v in matches[0].groups())
+    header = HEADER.search(output)
+    reset, plan = (s.strip() for s in header.groups()) if header else ("?", "?")
+    # Do not expose arbitrary remote text, accidental auth material, or controls.
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", reset):
+        reset = "?"
+    if not re.fullmatch(r"KIRO [A-Z+ ]{1,30}", plan):
+        plan = "?"
+    if limit <= 0:
+        raise ValueError("Limite de plano inválido.")
+    return Balance(account, used, limit, reset, plan)
+
+def probe(cli, account, timeout):
+    # Empty cwd: not inside the caller's repository or project-specific hooks.
+    # Do not change any login state; CLI auth precedence remains Kiro's own.
+    try:
+        with tempfile.TemporaryDirectory(prefix="kiro-key-") as cwd:
+            result = subprocess.run(
+                [cli, "chat", "--v2", "--no-interactive", "/usage"],
+                env=with_key(account), cwd=cwd, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=timeout, check=False,
+            )
+    except subprocess.TimeoutExpired:
+        raise ValueError("Tempo de consulta excedido.") from None
+    except OSError:
+        raise ValueError("Falha ao executar a CLI.") from None
+    if result.returncode:
+        # Avoid printing raw CLI diagnostics, which may include credentials.
+        raise ValueError(f"CLI terminou com código {result.returncode}.")
+    return parse_usage(account, result.stdout + "\n" + result.stderr)
+
+def fmt(n):
+    return f"{n:.2f}"
+
+def show_balances(balances):
+    if not balances:
+        return
+    rows = [(b.account.name, fmt(b.used), fmt(b.limit), fmt(b.available), b.reset, b.plan)
+            for b in sorted(balances, key=lambda b: -b.available)]
+    headings = ("CHAVE", "USADOS", "PLANO", "DISPONÍVEIS", "REINÍCIO", "TIPO")
+    widths = [max(len(h), *(len(row[i]) for row in rows)) for i, h in enumerate(headings)]
+    for row in [headings] + rows:
+        print("  ".join(v.rjust(w) if i in (1, 2, 3) else v.ljust(w)
+                        for i, (v, w) in enumerate(zip(row, widths))), flush=True)
+
+def launch(cli, account, args, dry_run, available=None):
+    suffix = f" ({fmt(available)} créditos incluídos restantes)" if available is not None else ""
+    print(f"Selecionada: {account.name}{suffix}", file=sys.stderr, flush=True)
+    if dry_run:
+        return 0
+    # Inherit cwd, terminal and command arguments; do not export to parent shell.
+    os.execve(cli, [cli, *args], with_key(account))
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    kiro_args = []
+    if "--" in argv:
+        i = argv.index("--")
+        argv, kiro_args = argv[:i], argv[i+1:]
+    p = argparse.ArgumentParser(
+        description="Seleciona uma conta Kiro autorizada com maior saldo do plano.",
+        epilog="Atenção: login ativo no navegador pode prevalecer sobre KIRO_API_KEY. "
+               "Confira kiro-cli whoami. O saldo de add-ons não é considerado.",
+    )
+    p.add_argument("mode", nargs="?", default="auto", choices=("auto", "list", "run"))
+    p.add_argument("name", nargs="?", help="Apelido para o modo run")
+    p.add_argument("-f", "--keys", type=Path, default=default_path(),
+                   help="Arquivo de chaves (padrão: XDG_CONFIG_HOME/kiro-key/keys.txt ou ~/.config/kiro-key/keys.txt)")
+    p.add_argument("--timeout", type=float, default=30, help="Timeout por consulta em segundos (30)")
+    p.add_argument("--dry-run", action="store_true", help="Seleciona sem abrir o Kiro")
+    p.add_argument("--version", action="version", version=f"kiro-key {VERSION}")
+    args = p.parse_args(argv)
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        p.error("--timeout deve ser positivo")
+    if args.mode == "run" and not args.name:
+        p.error("run requer um apelido")
+    if args.mode != "run" and args.name:
+        p.error("apelido só é aceito no modo run")
+    if args.mode == "list" and kiro_args:
+        p.error("list não aceita argumentos de lançamento")
+    try:
+        accounts = read_accounts(args.keys)
+        cli = shutil.which("kiro-cli")
+        if cli is None:
+            raise ValueError("kiro-cli não encontrado no PATH.")
+        cli = str(Path(cli).absolute())
+        if args.mode == "run":
+            acc = next((a for a in accounts if a.name == args.name), None)
+            if acc is None:
+                raise ValueError("Apelido não encontrado.")
+            return launch(cli, acc, kiro_args, args.dry_run)
+        balances = []
+        for acc in accounts:
+            try:
+                balances.append(probe(cli, acc, args.timeout))
+            except ValueError as e:
+                print(f"{acc.name}: {e}", file=sys.stderr, flush=True)
+        show_balances(balances)
+        if args.mode == "list":
+            return 0 if len(balances) == len(accounts) else 1
+        if not balances:
+            raise ValueError("Nenhum saldo pôde ser consultado. Kiro não iniciado.")
+        if len(balances) < len(accounts):
+            print("A seleção considera apenas os saldos consultados com sucesso.", file=sys.stderr)
+        best = max(balances, key=lambda b: b.available)
+        if best.available <= 0:
+            raise ValueError("Nenhuma conta consultada tem créditos incluídos restantes. Kiro não iniciado.")
+        return launch(cli, best.account, kiro_args, args.dry_run, best.available)
+    except ValueError as e:
+        print(f"kiro-key: {e}", file=sys.stderr)
+        return 1
+    except OSError:
+        print("kiro-key: falha ao iniciar o processo.", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nCancelado.", file=sys.stderr)
+        return 130
+
+if __name__ == "__main__":
+    sys.exit(main())

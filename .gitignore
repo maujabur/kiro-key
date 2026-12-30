@@ -1,0 +1,10 @@
+# Credenciais e configurações privadas
+keys.txt
+*.keys
+keys.local*
+.env
+.env.*
+# Python
+__pycache__/
+*.py[cod]
+.venv/
